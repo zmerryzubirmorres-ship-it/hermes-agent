@@ -388,8 +388,10 @@ const SOURCE_REPO_ROOT = path.resolve(APP_ROOT, '../..')
 // build hasn't been invoked, or schema mismatch). Callers must handle null.
 //
 // Schema:
-//   { schemaVersion: 1, commit, branch, builtAt, dirty, source }
-const INSTALL_STAMP_SCHEMA_VERSION = 1
+//   schema 1: { commit, branch, builtAt, dirty, source }
+//   schema 2 adds immutable-package provenance: baseVersion, displayVersion,
+//   distance, and installMethod.
+const INSTALL_STAMP_SCHEMA_VERSION = 2
 
 function loadInstallStamp() {
   // Try packaged location first (resources/install-stamp.json), then the
@@ -407,7 +409,7 @@ function loadInstallStamp() {
       const parsed = JSON.parse(raw)
 
       if (parsed && typeof parsed === 'object' && typeof parsed.commit === 'string' && parsed.commit.length >= 7) {
-        if (parsed.schemaVersion !== INSTALL_STAMP_SCHEMA_VERSION) {
+        if (parsed.schemaVersion !== 1 && parsed.schemaVersion !== INSTALL_STAMP_SCHEMA_VERSION) {
           console.warn(
             `[hermes] install-stamp.json schemaVersion ${parsed.schemaVersion} != expected ${INSTALL_STAMP_SCHEMA_VERSION}; ignoring`
           )
@@ -419,6 +421,10 @@ function loadInstallStamp() {
           schemaVersion: parsed.schemaVersion,
           commit: parsed.commit,
           branch: parsed.branch || null,
+          baseVersion: typeof parsed.baseVersion === 'string' ? parsed.baseVersion : null,
+          displayVersion: typeof parsed.displayVersion === 'string' ? parsed.displayVersion : null,
+          distance: typeof parsed.distance === 'number' && parsed.distance >= 0 ? parsed.distance : null,
+          installMethod: typeof parsed.installMethod === 'string' ? parsed.installMethod : null,
           builtAt: parsed.builtAt || null,
           dirty: Boolean(parsed.dirty),
           source: parsed.source || null,
@@ -10252,6 +10258,9 @@ ipcMain.handle('hermes:updates:branch:set', async (_event, name) => {
 // which historically drifted (stuck at 0.0.2). Falls back to app.getVersion()
 // when the source tree can't be read (e.g. a packaged build without the repo).
 function resolveHermesVersion() {
+  if (INSTALL_STAMP?.displayVersion) {
+    return INSTALL_STAMP.displayVersion
+  }
   try {
     const root = resolveUpdateRoot()
     const initPath = path.join(root, 'hermes_cli', '__init__.py')
@@ -10284,8 +10293,56 @@ function showAboutPanelFresh() {
   app.showAboutPanel()
 }
 
+async function resolveHermesVersionInfo() {
+  if (INSTALL_STAMP) {
+    return {
+      appVersion: resolveHermesVersion(), baseVersion: INSTALL_STAMP.baseVersion ?? undefined,
+      distance: INSTALL_STAMP.distance ?? undefined, commit: INSTALL_STAMP.commit,
+      branch: INSTALL_STAMP.branch ?? undefined, source: INSTALL_STAMP.source ?? undefined,
+      installMethod: INSTALL_STAMP.installMethod ?? undefined, dirty: INSTALL_STAMP.dirty
+    }
+  }
+
+  const root = resolveUpdateRoot()
+  const baseVersion = resolveHermesVersion()
+  if (!directoryExists(path.join(root, '.git'))) {
+    return { appVersion: baseVersion, baseVersion }
+  }
+
+  const git = async args => {
+    const result = await runGit(args, { cwd: root })
+    return result.code === 0 ? result.stdout.trim() : ''
+  }
+  const [commit, branch, status] = await Promise.all([
+    git(['rev-parse', 'HEAD']), git(['rev-parse', '--abbrev-ref', 'HEAD']), git(['status', '--porcelain'])
+  ])
+  let releaseDate: string | undefined
+  try {
+    const init = fs.readFileSync(path.join(root, 'hermes_cli', '__init__.py'), 'utf8')
+    releaseDate = init.match(/__release_date__\s*=\s*["']([^"']+)["']/)?.[1]
+  } catch {
+    // The semver tag remains the primary boundary; legacy date metadata is
+    // only needed until the first SemVer-tagged release.
+  }
+  let distance: number | undefined
+  for (const tag of [`v${baseVersion}`, ...(releaseDate ? [`v${releaseDate}`] : [])]) {
+    const raw = await git(['rev-list', '--count', `${tag}..HEAD`])
+    const value = raw ? Number(raw) : Number.NaN
+    if (Number.isInteger(value) && value >= 0) {
+      distance = value
+      break
+    }
+  }
+  return {
+    appVersion: distance && distance > 0 ? `${baseVersion}+${distance}` : baseVersion,
+    baseVersion, distance, commit: commit || undefined,
+    branch: branch && branch !== 'HEAD' ? branch : undefined,
+    source: 'git' as const, dirty: Boolean(status)
+  }
+}
+
 ipcMain.handle('hermes:version', async () => ({
-  appVersion: resolveHermesVersion(),
+  ...(await resolveHermesVersionInfo()),
   electronVersion: process.versions.electron,
   nodeVersion: process.versions.node,
   platform: process.platform,
